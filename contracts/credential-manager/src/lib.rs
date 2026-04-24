@@ -11,6 +11,7 @@ const ADMIN: Symbol = symbol_short!("ADMIN");
 const ISSUER: Symbol = symbol_short!("ISSUER");
 const CRED: Symbol = symbol_short!("CRED");
 const IDSEQ: Symbol = symbol_short!("IDSEQ");
+const PAUSED: Symbol = symbol_short!("PAUSED");
 
 const MAX_CREDENTIALS_PER_TYPE_PER_ISSUER: u32 = 5;
 
@@ -23,6 +24,7 @@ const MAX_ISSUERS: u32 = 100;
 pub enum ContractError {
     CredentialLimitExceeded,
     CredentialAlreadyExpired,
+    ContractPaused,
 }
 
 // ── Data types ────────────────────────────────────────────────────────────────
@@ -118,6 +120,22 @@ impl CredentialManager {
         env.storage().instance().set(&ISSUER, &updated);
     }
 
+    // ── Pause / Unpause ───────────────────────────────────────────────────────
+
+    /// Pause the contract (admin only). Halts credential issuance and revocation.
+    pub fn pause(env: Env) {
+        Self::require_admin(&env);
+        env.storage().instance().set(&PAUSED, &true);
+        env.events().publish((ADMIN, symbol_short!("paused")), ());
+    }
+
+    /// Unpause the contract (admin only). Resumes normal operation.
+    pub fn unpause(env: Env) {
+        Self::require_admin(&env);
+        env.storage().instance().set(&PAUSED, &false);
+        env.events().publish((ADMIN, symbol_short!("unpaused")), ());
+    }
+
     // ── Credential lifecycle ──────────────────────────────────────────────────
 
     /// Issue a credential to a subject. Caller must be a registered issuer.
@@ -131,6 +149,7 @@ impl CredentialManager {
         expires_at: u64,
     ) -> BytesN<32> {
         issuer.require_auth();
+        Self::require_not_paused(&env);
         Self::require_issuer(&env, &issuer);
 
         // Enforce per-issuer-per-type-per-subject limit
@@ -194,6 +213,7 @@ impl CredentialManager {
     /// Revoke a credential. Only the original issuer can revoke.
     pub fn revoke_credential(env: Env, issuer: Address, credential_id: BytesN<32>) {
         issuer.require_auth();
+        Self::require_not_paused(&env);
 
         let key = Self::cred_key(&credential_id);
         let mut cred: Credential = env
@@ -247,6 +267,13 @@ impl CredentialManager {
     fn require_admin(env: &Env) {
         let admin: Address = env.storage().instance().get(&ADMIN).expect("not initialized");
         admin.require_auth();
+    }
+
+    fn require_not_paused(env: &Env) {
+        let paused: bool = env.storage().instance().get(&PAUSED).unwrap_or(false);
+        if paused {
+            panic!("ContractPaused");
+        }
     }
 
     fn require_issuer(env: &Env, issuer: &Address) {
@@ -495,6 +522,72 @@ mod tests {
         let new_admin = Address::generate(&env);
 
         client.transfer_admin(&attacker, &new_admin);
+    }
+
+    /// pause() prevents issue_credential from succeeding.
+    #[test]
+    #[should_panic]
+    fn test_issue_credential_when_paused() {
+        let (env, _admin, client) = setup();
+
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        client.pause();
+
+        let claims: Map<String, String> = Map::new(&env);
+        let sig = Bytes::from_array(&env, &[0u8; 64]);
+        client.issue_credential(&issuer, &subject, &CredentialType::Kyc, &claims, &sig, &0u64);
+    }
+
+    /// pause() prevents revoke_credential from succeeding.
+    #[test]
+    #[should_panic]
+    fn test_revoke_credential_when_paused() {
+        let (env, _admin, client) = setup();
+
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        let claims: Map<String, String> = Map::new(&env);
+        let sig = Bytes::from_array(&env, &[0u8; 64]);
+        let cred_id = client.issue_credential(&issuer, &subject, &CredentialType::Kyc, &claims, &sig, &0u64);
+
+        client.pause();
+        client.revoke_credential(&issuer, &cred_id);
+    }
+
+    /// unpause() allows operations to resume after a pause.
+    #[test]
+    fn test_unpause_resumes_operations() {
+        let (env, _admin, client) = setup();
+
+        let issuer = Address::generate(&env);
+        let subject = Address::generate(&env);
+        client.add_issuer(&issuer);
+
+        client.pause();
+        client.unpause();
+
+        let claims: Map<String, String> = Map::new(&env);
+        let sig = Bytes::from_array(&env, &[0u8; 64]);
+        let cred_id = client.issue_credential(&issuer, &subject, &CredentialType::Kyc, &claims, &sig, &0u64);
+        assert!(client.verify_credential(&cred_id));
+    }
+
+    /// Only admin can call pause().
+    #[test]
+    #[should_panic]
+    fn test_pause_unauthorized() {
+        let env2 = Env::default();
+        let contract_id = env2.register_contract(None, CredentialManager);
+        let client2 = CredentialManagerClient::new(&env2, &contract_id);
+        let real_admin = Address::generate(&env2);
+        client2.initialize(&real_admin);
+        // No mock_all_auths — admin auth will not be satisfied for a non-admin caller
+        client2.pause();
     }
 
     /// add_issuer must panic with MaxIssuersReached once MAX_ISSUERS (100) are registered.
